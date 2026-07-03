@@ -38,9 +38,27 @@ set(SOURCES "audio/audio_codec.cc"
             "device_state_machine.cc"
             "assets.cc"
             "main.cc"
+            "src/ble_manager.cpp"
+            "src/ble_tlv_protocol.cpp"
+            "src/data_processor.cpp"
+            "src/device_command.cpp"
+            "src/device_identity.cpp"
+            "src/emotion_analyzer_simple.cpp"
+            "src/influx_manager.cpp"
+            "src/mqtt_manager.cpp"
+            "src/ota_manager.cpp"
+            "src/radar_bootstrap.cpp"
+            "src/radar_manager.cpp"
+            "src/radar_platform.c"
+            "src/radar_uart.cpp"
+            "src/sleep_analyzer.cpp"
+            "src/system_state.cpp"
+            "src/tasks_manager.cpp"
+            "src/unified_signal.cpp"
+            "src/wifi_manager.cpp"
             )
 
-set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "protocols")
+set(INCLUDE_DIRS "." "include" "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "protocols")
 
 # Add board common files
 list(APPEND SOURCES
@@ -988,8 +1006,11 @@ idf_component_register(SRCS ${SOURCES}
                     PRIV_REQUIRES
                         esp_pm
                         esp_psram
+                        esp_event
                         esp_netif
+                        esp_wifi
                         esp_driver_gpio
+                        esp_driver_ledc
                         esp_driver_uart
                         esp_driver_spi
                         esp_driver_i2c
@@ -999,6 +1020,11 @@ idf_component_register(SRCS ${SOURCES}
                         esp_app_format
                         esp_lcd_st77912
                         app_update
+                        esp_http_client
+                        esp_https_ota
+                        mqtt
+                        mbedtls
+                        nvs_flash
                         spi_flash
                         console
                         efuse

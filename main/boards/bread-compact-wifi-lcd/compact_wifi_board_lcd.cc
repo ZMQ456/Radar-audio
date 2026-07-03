@@ -8,13 +8,20 @@
 #include "mcp_server.h"
 #include "lamp_controller.h"
 #include "led/single_led.h"
+#include "radar_bootstrap.h"
+#include "radar_wifi_manager.h"
+#include "system_info.h"
+#include "assets/lang_config.h"
 
 #include <esp_log.h>
+#include <esp_wifi.h>
 #include <driver/i2c_master.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 #include <driver/spi_common.h>
+#include <cJSON.h>
+#include <font_awesome.h>
 
 #if defined(LCD_TYPE_ILI9341_SERIAL)
 #include "esp_lcd_ili9341.h"
@@ -65,6 +72,72 @@ private:
     Button boot_button_;
     LcdDisplay* display_;
     i2c_master_bus_handle_t codec_i2c_bus_ = nullptr;
+    TaskHandle_t radar_network_monitor_task_ = nullptr;
+    WiFiManagerState last_radar_wifi_state_ = WIFI_MANAGER_IDLE;
+    uint8_t last_radar_has_credentials_ = 0xFF;
+
+    static void RadarNetworkMonitorTask(void* arg) {
+        auto* self = static_cast<CompactWifiBoardLCD*>(arg);
+        while (true) {
+            self->PublishRadarWifiState(wifi_manager_get_snapshot());
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+
+    void StartRadarNetworkMonitor() {
+        if (radar_network_monitor_task_ != nullptr) {
+            return;
+        }
+        xTaskCreate(RadarNetworkMonitorTask, "radar_net_mon", 4096, this, 4, &radar_network_monitor_task_);
+    }
+
+    void PublishRadarWifiState(const WiFiManagerSnapshot& snapshot) {
+        if (snapshot.state == last_radar_wifi_state_ &&
+            snapshot.has_credentials == last_radar_has_credentials_) {
+            return;
+        }
+
+        last_radar_wifi_state_ = snapshot.state;
+        last_radar_has_credentials_ = snapshot.has_credentials;
+
+        switch (snapshot.state) {
+        case WIFI_MANAGER_SCANNING:
+            OnNetworkEvent(NetworkEvent::Scanning);
+            break;
+        case WIFI_MANAGER_CONNECTING:
+        case WIFI_MANAGER_CONFIGURING:
+            OnNetworkEvent(NetworkEvent::Connecting,
+                           snapshot.ssid[0] != '\0' ? snapshot.ssid : "Radar BLE WiFi");
+            break;
+        case WIFI_MANAGER_CONNECTED:
+            OnNetworkEvent(NetworkEvent::Connected,
+                           snapshot.ssid[0] != '\0' ? snapshot.ssid : "WiFi");
+            break;
+        case WIFI_MANAGER_INITIALIZED:
+        case WIFI_MANAGER_IDLE:
+            if (snapshot.has_credentials == 0U) {
+                EnterRadarBleConfigMode();
+            }
+            break;
+        case WIFI_MANAGER_DISCONNECTED:
+        case WIFI_MANAGER_ERROR:
+        default:
+            OnNetworkEvent(NetworkEvent::Disconnected);
+            break;
+        }
+    }
+
+    void EnterRadarBleConfigMode() {
+        in_config_mode_ = true;
+        Application::GetInstance().SetDeviceState(kDeviceStateWifiConfiguring);
+        OnNetworkEvent(NetworkEvent::WifiConfigModeEnter);
+        Application::GetInstance().Schedule([]() {
+            Application::GetInstance().Alert("BLE配网",
+                                             "请使用雷达 BLE 配网写入 WiFi",
+                                             "bluetooth",
+                                             Lang::Sounds::OGG_WIFICONFIG);
+        });
+    }
 
     void InitializeCodecI2c() {
         ESP_LOGI(TAG, "Initialize codec I2C port=%d sda=%d scl=%d", AUDIO_CODEC_I2C_NUM, AUDIO_CODEC_I2C_SDA_PIN, AUDIO_CODEC_I2C_SCL_PIN);
@@ -144,7 +217,7 @@ private:
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
-                EnterWifiConfigMode();
+                EnterRadarBleConfigMode();
                 return;
             }
             app.ToggleChatState();
@@ -202,6 +275,96 @@ public:
             return &backlight;
         }
         return nullptr;
+    }
+
+    virtual void StartNetwork() override {
+        OnNetworkEvent(NetworkEvent::Connecting, "Radar BLE WiFi");
+        if (!radar_bootstrap_is_started()) {
+            ESP_LOGE(TAG, "Radar services are not started");
+            OnNetworkEvent(NetworkEvent::Disconnected);
+            return;
+        }
+
+        StartRadarNetworkMonitor();
+        PublishRadarWifiState(wifi_manager_get_snapshot());
+    }
+
+    virtual const char* GetNetworkStateIcon() override {
+        const WiFiManagerSnapshot snapshot = wifi_manager_get_snapshot();
+        if (in_config_mode_ || snapshot.has_credentials == 0U) {
+            return FONT_AWESOME_BLUETOOTH;
+        }
+        if (snapshot.connected == 0U) {
+            return FONT_AWESOME_WIFI_SLASH;
+        }
+        if (snapshot.rssi >= -65) {
+            return FONT_AWESOME_WIFI;
+        }
+        if (snapshot.rssi >= -75) {
+            return FONT_AWESOME_WIFI_FAIR;
+        }
+        return FONT_AWESOME_WIFI_WEAK;
+    }
+
+    virtual std::string GetBoardJson() override {
+        const WiFiManagerSnapshot snapshot = wifi_manager_get_snapshot();
+        std::string json = R"({"type":")" + std::string(BOARD_TYPE) + R"(",)";
+        json += R"("name":")" + std::string(BOARD_NAME) + R"(",)";
+        if (snapshot.connected != 0U) {
+            json += R"("ssid":")" + std::string(snapshot.ssid) + R"(",)";
+            json += R"("rssi":)" + std::to_string(snapshot.rssi) + R"(,)";
+            json += R"("ip":")" + std::string(snapshot.ip) + R"(",)";
+        }
+        json += R"("mac":")" + SystemInfo::GetMacAddress() + R"("})";
+        return json;
+    }
+
+    virtual std::string GetDeviceStatusJson() override {
+        auto root = cJSON_CreateObject();
+        auto audio_speaker = cJSON_CreateObject();
+        if (auto codec = GetAudioCodec()) {
+            cJSON_AddNumberToObject(audio_speaker, "volume", codec->output_volume());
+        }
+        cJSON_AddItemToObject(root, "audio_speaker", audio_speaker);
+
+        auto screen = cJSON_CreateObject();
+        if (auto backlight = GetBacklight()) {
+            cJSON_AddNumberToObject(screen, "brightness", backlight->brightness());
+        }
+        cJSON_AddItemToObject(root, "screen", screen);
+
+        const WiFiManagerSnapshot snapshot = wifi_manager_get_snapshot();
+        auto network = cJSON_CreateObject();
+        cJSON_AddStringToObject(network, "type", "wifi");
+        cJSON_AddStringToObject(network, "provisioning", "radar_ble");
+        cJSON_AddStringToObject(network, "ssid", snapshot.ssid);
+        const char* signal = snapshot.rssi >= -60 ? "strong" : (snapshot.rssi >= -70 ? "medium" : "weak");
+        cJSON_AddStringToObject(network, "signal", signal);
+        cJSON_AddBoolToObject(network, "connected", snapshot.connected != 0U);
+        cJSON_AddItemToObject(root, "network", network);
+
+        float temp = 0.0f;
+        if (GetTemperature(temp)) {
+            auto chip = cJSON_CreateObject();
+            cJSON_AddNumberToObject(chip, "temperature", temp);
+            cJSON_AddItemToObject(root, "chip", chip);
+        }
+
+        auto str = cJSON_PrintUnformatted(root);
+        std::string result(str);
+        cJSON_free(str);
+        cJSON_Delete(root);
+        return result;
+    }
+
+    virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
+        wifi_ps_type_t ps_type = WIFI_PS_NONE;
+        if (level == PowerSaveLevel::LOW_POWER) {
+            ps_type = WIFI_PS_MAX_MODEM;
+        } else if (level == PowerSaveLevel::BALANCED) {
+            ps_type = WIFI_PS_MIN_MODEM;
+        }
+        esp_wifi_set_ps(ps_type);
     }
 };
 

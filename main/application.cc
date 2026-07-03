@@ -9,6 +9,7 @@
 #include "mcp_server.h"
 #include "assets.h"
 #include "settings.h"
+#include "radar_bootstrap.h"
 
 #include <cstring>
 #include <esp_log.h>
@@ -154,6 +155,13 @@ void Application::Initialize() {
                 break;
         }
     });
+
+    // Start Radar services before network bridging. Radar owns BLE provisioning,
+    // WiFi connection, UART parsing and radar analysis tasks.
+    if (!radar_bootstrap_start()) {
+        ESP_LOGE(TAG, "Failed to start Radar services");
+        xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
+    }
 
     // Start network asynchronously
     board.StartNetwork();

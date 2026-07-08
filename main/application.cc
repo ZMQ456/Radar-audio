@@ -9,7 +9,9 @@
 #include "mcp_server.h"
 #include "assets.h"
 #include "settings.h"
+#include "app_config.h"
 #include "radar_bootstrap.h"
+#include "mqtt_manager.h"
 
 #include <cstring>
 #include <esp_log.h>
@@ -20,6 +22,7 @@
 
 #define TAG "Application"
 
+static constexpr uint32_t kAudioStartMqttLogIntervalMs = 5000U;
 
 Application::Application() {
     event_group_ = xEventGroupCreate();
@@ -68,11 +71,6 @@ void Application::Initialize() {
     display->SetupUI();
     // Print board name/version info
     display->SetChatMessage("system", SystemInfo::GetUserAgent().c_str());
-
-    // Setup the audio service
-    auto codec = board.GetAudioCodec();
-    audio_service_.Initialize(codec);
-    audio_service_.Start();
 
     AudioServiceCallbacks callbacks;
     callbacks.on_send_queue_available = [this]() {
@@ -255,6 +253,11 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
+#if APP_XIAOZHI_VOICE_ENABLED
+            if (!audio_service_started_) {
+                StartAudioServiceOnce();
+            }
+#endif
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
         
@@ -266,11 +269,47 @@ void Application::Run() {
     }
 }
 
+void Application::StartAudioServiceOnce() {
+    if (audio_service_started_) {
+        return;
+    }
+
+#if APP_RADAR_MQTT_ENABLED
+    if (!mqtt_manager_is_connected()) {
+        static uint32_t last_mqtt_wait_log_ms = 0U;
+        const MqttManagerSnapshot snapshot = mqtt_manager_get_snapshot();
+        const uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+        if (last_mqtt_wait_log_ms == 0U ||
+            (now_ms - last_mqtt_wait_log_ms) >= kAudioStartMqttLogIntervalMs) {
+            ESP_LOGI(TAG,
+                     "Delay audio service until MQTT connected state=%d attempts=%u configured=%u",
+                     (int)snapshot.state,
+                     (unsigned)snapshot.reconnect_attempts,
+                     (unsigned)snapshot.configured);
+            last_mqtt_wait_log_ms = now_ms;
+        }
+        return;
+    }
+#endif
+
+    auto& board = Board::GetInstance();
+    ESP_LOGI(TAG, "Start audio service after MQTT connected");
+    auto codec = board.GetAudioCodec();
+    audio_service_.Initialize(codec);
+    audio_service_.Start();
+    audio_service_started_ = true;
+}
+
 void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
+#if APP_XIAOZHI_VOICE_ENABLED
+    StartAudioServiceOnce();
+#endif
+
     auto state = GetDeviceState();
 
     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
+#if APP_XIAOZHI_ACTIVATION_ENABLED
         // Network is ready, start activation
         SetDeviceState(kDeviceStateActivating);
         if (activation_task_handle_ != nullptr) {
@@ -284,6 +323,14 @@ void Application::HandleNetworkConnectedEvent() {
             app->activation_task_handle_ = nullptr;
             vTaskDelete(NULL);
         }, "activation", 4096 * 2, this, 2, &activation_task_handle_);
+        if (activation_task_handle_ == nullptr) {
+            ESP_LOGE(TAG, "Failed to create activation task");
+            SetDeviceState(kDeviceStateIdle);
+        }
+#else
+        ESP_LOGI(TAG, "Xiaozhi activation disabled for Radar-first build");
+        SetDeviceState(kDeviceStateIdle);
+#endif
     }
 
     // Update the status bar immediately to show the network state
@@ -324,24 +371,29 @@ void Application::HandleActivationDoneEvent() {
 
     Schedule([this]() {
         // Play the success sound to indicate the device is ready
-        audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
+        PlaySound(Lang::Sounds::OGG_SUCCESS);
     });
 }
 
 void Application::ActivationTask() {
+    ESP_LOGI(TAG, "Activation task started");
     // Create OTA object for activation process
     ota_ = std::make_unique<Ota>();
 
     // Check for new assets version
+    ESP_LOGI(TAG, "Activation step: check assets");
     CheckAssetsVersion();
 
     // Check for new firmware version
+    ESP_LOGI(TAG, "Activation step: check firmware/version");
     CheckNewVersion();
 
     // Initialize the protocol
+    ESP_LOGI(TAG, "Activation step: initialize protocol");
     InitializeProtocol();
 
     // Signal completion to main loop
+    ESP_LOGI(TAG, "Activation task completed");
     xEventGroupSetBits(event_group_, MAIN_EVENT_ACTIVATION_DONE);
 }
 
@@ -642,7 +694,7 @@ void Application::ShowActivationCode(const std::string& code, const std::string&
         auto it = std::find_if(digit_sounds.begin(), digit_sounds.end(),
             [digit](const digit_sound& ds) { return ds.digit == digit; });
         if (it != digit_sounds.end()) {
-            audio_service_.PlaySound(it->sound);
+            PlaySound(it->sound);
         }
     }
 }
@@ -654,7 +706,7 @@ void Application::Alert(const char* status, const char* message, const char* emo
     display->SetEmotion(emotion);
     display->SetChatMessage("system", message);
     if (!sound.empty()) {
-        audio_service_.PlaySound(sound);
+        PlaySound(sound);
     }
 }
 
@@ -813,7 +865,7 @@ void Application::HandleWakeWordDetectedEvent() {
         if (state == kDeviceStateListening) {
             protocol_->SendStartListening(GetDefaultListeningMode());
             audio_service_.ResetDecoder();
-            audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+            PlaySound(Lang::Sounds::OGG_POPUP);
             // Re-enable wake word detection as it was stopped by the detection itself
             audio_service_.EnableWakeWordDetection(true);
         } else {
@@ -872,8 +924,10 @@ void Application::HandleStateChangedEvent() {
             display->SetStatus(Lang::Strings::STANDBY);
             display->ClearChatMessages();  // Clear messages first
             display->SetEmotion("neutral"); // Then set emotion (wechat mode checks child count)
-            audio_service_.EnableVoiceProcessing(false);
-            audio_service_.EnableWakeWordDetection(true);
+            if (audio_service_started_) {
+                audio_service_.EnableVoiceProcessing(false);
+                audio_service_.EnableWakeWordDetection(true);
+            }
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
@@ -883,6 +937,10 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
+            if (!audio_service_started_) {
+                ESP_LOGW(TAG, "Ignore listening state before audio service starts");
+                break;
+            }
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
@@ -908,11 +966,15 @@ void Application::HandleStateChangedEvent() {
             // Play popup sound after ResetDecoder (in EnableVoiceProcessing) has been called
             if (play_popup_on_listening_) {
                 play_popup_on_listening_ = false;
-                audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+                PlaySound(Lang::Sounds::OGG_POPUP);
             }
             break;
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING);
+            if (!audio_service_started_) {
+                ESP_LOGW(TAG, "Ignore speaking state before audio service starts");
+                break;
+            }
 
             if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
@@ -922,8 +984,10 @@ void Application::HandleStateChangedEvent() {
             audio_service_.ResetDecoder();
             break;
         case kDeviceStateWifiConfiguring:
-            audio_service_.EnableVoiceProcessing(false);
-            audio_service_.EnableWakeWordDetection(false);
+            if (audio_service_started_) {
+                audio_service_.EnableVoiceProcessing(false);
+                audio_service_.EnableWakeWordDetection(false);
+            }
             break;
         default:
             // Do nothing
@@ -963,7 +1027,10 @@ void Application::Reboot() {
         protocol_->CloseAudioChannel();
     }
     protocol_.reset();
-    audio_service_.Stop();
+    if (audio_service_started_) {
+        audio_service_.Stop();
+        audio_service_started_ = false;
+    }
 
     vTaskDelay(pdMS_TO_TICKS(1000));
     esp_restart();
@@ -992,7 +1059,10 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
     display->SetChatMessage("system", message.c_str());
 
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
-    audio_service_.Stop();
+    if (audio_service_started_) {
+        audio_service_.Stop();
+        audio_service_started_ = false;
+    }
     vTaskDelay(pdMS_TO_TICKS(1000));
 
     bool upgrade_success = Ota::Upgrade(upgrade_url, [this, display](int progress, size_t speed) {
@@ -1006,7 +1076,8 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
     if (!upgrade_success) {
         // Upgrade failed, restart audio service and continue running
         ESP_LOGE(TAG, "Firmware upgrade failed, restarting audio service and continuing operation...");
-        audio_service_.Start(); // Restart audio service
+        audio_service_.Start();
+        audio_service_started_ = true;
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER); // Restore power save level
         Alert(Lang::Strings::ERROR, Lang::Strings::UPGRADE_FAILED, "circle_xmark", Lang::Sounds::OGG_EXCLAMATION);
         vTaskDelay(pdMS_TO_TICKS(3000));
@@ -1085,6 +1156,10 @@ void Application::SetAecMode(AecMode mode) {
     Schedule([this]() {
         auto& board = Board::GetInstance();
         auto display = board.GetDisplay();
+        if (!audio_service_started_) {
+            display->ShowNotification(Lang::Strings::RTC_MODE_OFF);
+            return;
+        }
         switch (aec_mode_) {
         case kAecOff:
             audio_service_.EnableDeviceAec(false);
@@ -1108,6 +1183,10 @@ void Application::SetAecMode(AecMode mode) {
 }
 
 void Application::PlaySound(const std::string_view& sound) {
+    if (!audio_service_started_) {
+        ESP_LOGI(TAG, "Skip sound before audio service starts");
+        return;
+    }
     audio_service_.PlaySound(sound);
 }
 

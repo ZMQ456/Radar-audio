@@ -24,6 +24,6 @@ extern "C" void app_main(void)
 
     // Initialize and run the application
     auto& app = Application::GetInstance();
-    app.Initialize();
+    app.Initialize(); //初始化应用程序，包括显示、音频、网络回调等。网络连接异步启动。
     app.Run();  // This function runs the main event loop and never returns
 }

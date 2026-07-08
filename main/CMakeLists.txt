@@ -1006,6 +1006,7 @@ idf_component_register(SRCS ${SOURCES}
                     PRIV_REQUIRES
                         esp_pm
                         esp_psram
+                        esp_coex
                         esp_event
                         esp_netif
                         esp_wifi

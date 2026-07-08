@@ -1,5 +1,7 @@
 #include "device_identity.h"
 
+#include <cstdint>
+
 #include "app_config.h"
 #include "esp_err.h"
 #include "esp_log.h"
@@ -112,10 +114,13 @@ bool device_identity_init(void)
     system_state_set_device_id(gDeviceIdentity.device_id);
     system_state_set_device_sn(gDeviceIdentity.device_sn);
 
+    const uint32_t deviceSnHi = static_cast<uint32_t>(gDeviceIdentity.device_sn >> 32);
+    const uint32_t deviceSnLo = static_cast<uint32_t>(gDeviceIdentity.device_sn & 0xFFFFFFFFULL);
     ESP_LOGI(TAG,
-             "loaded device identity device_id=%u device_sn=%llu",
+             "loaded device identity device_id=%u device_sn=0x%08x%08x",
              (unsigned)gDeviceIdentity.device_id,
-             (unsigned long long)gDeviceIdentity.device_sn);
+             (unsigned)deviceSnHi,
+             (unsigned)deviceSnLo);
     return true;
 }
 

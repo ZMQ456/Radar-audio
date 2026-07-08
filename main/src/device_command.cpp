@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
@@ -92,10 +93,13 @@ bool device_command_handle_line(const char *line)
 
     if (std::strcmp(input, "show_device") == 0) {
         const DeviceIdentity identity = device_identity_get();
+        const uint32_t deviceSnHi = static_cast<uint32_t>(identity.device_sn >> 32);
+        const uint32_t deviceSnLo = static_cast<uint32_t>(identity.device_sn & 0xFFFFFFFFULL);
         ESP_LOGI(TAG,
-                 "device identity device_id=%u device_sn=%llu",
+                 "device identity device_id=%u device_sn=0x%08x%08x",
                  static_cast<unsigned>(identity.device_id),
-                 static_cast<unsigned long long>(identity.device_sn));
+                 static_cast<unsigned>(deviceSnHi),
+                 static_cast<unsigned>(deviceSnLo));
         return true;
     }
 
@@ -132,7 +136,12 @@ bool device_command_handle_line(const char *line)
             return true;
         }
 
-        ESP_LOGI(TAG, "device sn updated to %llu", static_cast<unsigned long long>(deviceSn));
+        const uint32_t deviceSnHi = static_cast<uint32_t>(deviceSn >> 32);
+        const uint32_t deviceSnLo = static_cast<uint32_t>(deviceSn & 0xFFFFFFFFULL);
+        ESP_LOGI(TAG,
+                 "device sn updated to 0x%08x%08x",
+                 static_cast<unsigned>(deviceSnHi),
+                 static_cast<unsigned>(deviceSnLo));
         return true;
     }
 

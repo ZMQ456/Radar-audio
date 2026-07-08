@@ -38,10 +38,13 @@ static SemaphoreHandle_t gWifiOperationMutex = nullptr;
 static volatile bool gManualConfigActive = false;
 static volatile bool gScanInProgress = false;
 static volatile bool gWifiConnecting = false;  // WiFi 连接中标志
+static volatile bool gWifiAssociated = false;
 
 static constexpr EventBits_t WIFI_CONNECTED_BIT = BIT0;
 static constexpr EventBits_t WIFI_FAIL_BIT = BIT1;
+static constexpr EventBits_t WIFI_ASSOCIATED_BIT = BIT2;
 static constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 10000;
+static constexpr uint32_t WIFI_DHCP_TIMEOUT_MS = 30000;
 static constexpr uint32_t WIFI_RECONNECT_INTERVAL_MS = 3000;
 static constexpr uint32_t WIFI_QUICK_RECONNECT_INTERVAL_MS = 1000;
 static constexpr uint32_t WIFI_QUICK_RECONNECT_MAX = 3;
@@ -267,6 +270,7 @@ static bool wifi_manager_connect_with_credentials(const char *ssid, const char *
     // 设置状态为 CONNECTING
     wifi_manager_set_state_internal(WIFI_MANAGER_CONNECTING);
     gWifiConnecting = true;  // 一进入连接流程就设上，让 BLE 全程让路
+    gWifiAssociated = false;
     gWifiState.connected = 0U;
     gWifiState.ip[0] = '\0';
     gWifiState.rssi = -127;
@@ -278,7 +282,8 @@ static bool wifi_manager_connect_with_credentials(const char *ssid, const char *
     radar_sleep_ms(100);
 
     if (gWifiEventGroup != nullptr) {
-        xEventGroupClearBits(gWifiEventGroup, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
+        xEventGroupClearBits(gWifiEventGroup,
+                             WIFI_CONNECTED_BIT | WIFI_FAIL_BIT | WIFI_ASSOCIATED_BIT);
     }
 
     // 准备 WiFi 配置
@@ -360,19 +365,47 @@ static bool wifi_manager_connect_with_credentials(const char *ssid, const char *
     }
 
     // 等待连接结果
-    const EventBits_t bits = xEventGroupWaitBits(gWifiEventGroup,
-                                                 WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
-                                                 pdTRUE,
-                                                 pdFALSE,
-                                                 pdMS_TO_TICKS(WIFI_CONNECT_TIMEOUT_MS));
+    EventBits_t bits = xEventGroupWaitBits(gWifiEventGroup,
+                                           WIFI_CONNECTED_BIT | WIFI_FAIL_BIT | WIFI_ASSOCIATED_BIT,
+                                           pdTRUE,
+                                           pdFALSE,
+                                           pdMS_TO_TICKS(WIFI_CONNECT_TIMEOUT_MS));
 
     if ((bits & WIFI_CONNECTED_BIT) != 0U) {
         ESP_LOGI(TAG, "wifi connected to ssid=%s", gSsid);
         return true;
     }
 
+    if ((bits & WIFI_FAIL_BIT) != 0U) {
+        ESP_LOGW(TAG, "wifi connect fail ssid=%s", gSsid);
+        gWifiConnecting = false;
+        gWifiAssociated = false;
+        wifi_manager_set_state_internal(wifi_manager_idle_state_after_operation());
+        return false;
+    }
+
+    if ((bits & WIFI_ASSOCIATED_BIT) != 0U || gWifiAssociated) {
+        ESP_LOGW(TAG, "wifi associated with ssid=%s, waiting for ip", gSsid);
+        bits = xEventGroupWaitBits(gWifiEventGroup,
+                                   WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
+                                   pdTRUE,
+                                   pdFALSE,
+                                   pdMS_TO_TICKS(WIFI_DHCP_TIMEOUT_MS));
+        if ((bits & WIFI_CONNECTED_BIT) != 0U) {
+            ESP_LOGI(TAG, "wifi connected to ssid=%s", gSsid);
+            return true;
+        }
+        if ((bits & WIFI_FAIL_BIT) == 0U && gWifiAssociated) {
+            ESP_LOGW(TAG, "wifi dhcp timeout ssid=%s, keep associated station running", gSsid);
+            gWifiConnecting = false;
+            wifi_manager_set_state_internal(WIFI_MANAGER_CONNECTING);
+            return true;
+        }
+    }
+
     ESP_LOGW(TAG, "wifi connect timeout/fail ssid=%s", gSsid);
     gWifiConnecting = false;
+    gWifiAssociated = false;
     wifi_manager_set_state_internal(wifi_manager_idle_state_after_operation());
     return false;
 }
@@ -420,7 +453,11 @@ static void wifi_event_handler(void *arg,
     }
 
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_CONNECTED) {
+        gWifiAssociated = true;
         WiFiEvent(TASK_WIFI_EVENT_STA_CONNECTED);
+        if (gWifiEventGroup != nullptr) {
+            xEventGroupSetBits(gWifiEventGroup, WIFI_ASSOCIATED_BIT);
+        }
         ESP_LOGI(TAG, "wifi sta connected");
         return;
     }
@@ -428,6 +465,7 @@ static void wifi_event_handler(void *arg,
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         gWifiState.rssi = -127;
         gWifiState.connected = 0U;
+        gWifiAssociated = false;
         gWifiConnecting = false;  // 连接失败/断开，清除标志
         gWifiState.rssi = -127;
         gWifiState.ip[0] = '\0';
@@ -442,6 +480,7 @@ static void wifi_event_handler(void *arg,
 
     if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         gWifiState.connected = 1U;
+        gWifiAssociated = true;
         wifi_manager_set_state_internal(WIFI_MANAGER_CONNECTED);
         gWifiConnecting = false;  // 连接成功，清除标志
         gQuickReconnectCount = 0U;
@@ -482,6 +521,7 @@ static void wifi_reconnect_task(void *parameter)
             gWifiState.initialized != 0U &&
             gWifiState.has_credentials != 0U &&
             gWifiState.connected == 0U &&
+            !gWifiAssociated &&
             !gManualConfigActive &&
             !gScanInProgress &&
             gWifiState.state != WIFI_MANAGER_CONNECTING &&
@@ -1001,7 +1041,7 @@ bool wifi_manager_init(void)
     if (gReconnectTaskHandle == nullptr) {
         xTaskCreate(wifi_reconnect_task,
                     "wifi_reconnect_task",
-                    8192,  // 从 4096 增加到 8192，避免栈溢出
+                    6144,
                     nullptr,
                     2,
                     &gReconnectTaskHandle);
@@ -1162,7 +1202,9 @@ bool wifi_manager_configure_and_connect(const char *ssid, const char *password)
         gQuickReconnectCount = 0U;
         gLastReconnectAttemptMs = 0U;
         gLastConfigResult = WIFI_MANAGER_CONFIG_OK;
-        wifi_manager_set_state_internal(WIFI_MANAGER_CONNECTED);
+        wifi_manager_set_state_internal(gWifiState.connected != 0U
+                                            ? WIFI_MANAGER_CONNECTED
+                                            : WIFI_MANAGER_CONNECTING);
         return true;
     }
 

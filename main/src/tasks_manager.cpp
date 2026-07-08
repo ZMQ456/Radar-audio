@@ -2,6 +2,7 @@
 
 #include <inttypes.h>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -20,7 +21,6 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
-#include "influx_manager.h"
 #include "emotion_analyzer_simple.h"
 #include "radar_manager.h"
 #include "sleep_analyzer.h"
@@ -30,6 +30,10 @@
 #include "radar_wifi_manager.h"
 #include "mqtt_manager.h"
 #include "unified_signal.h"
+
+#if APP_RADAR_INFLUX_ENABLED
+#include "influx_manager.h"
+#endif
 
 static const char *TAG = "tasks_manager";
 
@@ -55,13 +59,19 @@ static bool gContinuousSendEnabled = false;
 static bool gRadarSleepQueryEnabled = true;
 static uint32_t gContinuousSendIntervalMs = 500U;
 static uint64_t gLastContinuousCheckMs = 0U;
+static uint64_t gLastMqttHeartbeatMs = 0U;
+static uint64_t gLastMqttDailySendMs = 0U;
+static uint64_t gLastMqttSleepSendMs = 0U;
+
+#if APP_RADAR_INFLUX_ENABLED
 static RadarReportSnapshot gLastInfluxDailySnapshot = {};
 static bool gHasLastInfluxDailySnapshot = false;
 static uint64_t gLastInfluxDailySendMs = 0U;
 static uint64_t gLastInfluxSleepSendMs = 0U;
-static uint64_t gLastMqttHeartbeatMs = 0U;
-static uint64_t gLastMqttDailySendMs = 0U;
-static uint64_t gLastMqttSleepSendMs = 0U;
+#endif
+
+#define RADAR_BOOT_BUTTON_ENABLED (APP_BOOT_BUTTON_PIN >= 0 && APP_CONFIG_CLEAR_PIN >= 0)
+#define RADAR_NETWORK_LED_ENABLED (APP_NETWORK_LED_PIN >= 0 && APP_CONFIG_CLEAR_PIN >= 0)
 
 struct WiFiConfigRequest {
     uint8_t request_type;
@@ -74,16 +84,30 @@ struct WiFiConfigRequest {
 static constexpr uint8_t kWiFiRequestScan = 1U;
 static constexpr uint8_t kWiFiRequestConfigure = 2U;
 
-static constexpr uint32_t kInfluxDailyForceSendIntervalMs = 60000U;
-static constexpr uint32_t kInfluxDailyMinSendIntervalMs = 1500U;
-static constexpr uint32_t kInfluxSleepSendIntervalMs = 5000U;
 static constexpr uint32_t kMqttHeartbeatIntervalMs = 10000U;
 static constexpr uint32_t kMqttDailyDataIntervalMs = 5000U;
 static constexpr uint32_t kMqttSleepDataIntervalMs = 10000U;
+static constexpr uint32_t kAnalysisStackLogIntervalMs = 30000U;
+
+#if APP_RADAR_INFLUX_ENABLED
+static constexpr uint32_t kInfluxDailyForceSendIntervalMs = 60000U;
+static constexpr uint32_t kInfluxDailyMinSendIntervalMs = 1500U;
+static constexpr uint32_t kInfluxSleepSendIntervalMs = 5000U;
+#endif
 
 static uint8_t wifi_status_to_ble(const WiFiManagerSnapshot &snapshot);
+static void make_compact_mac(const char *mac, char *buffer, size_t bufferSize);
 static bool send_ble_device_info_push_to_ble(void);
 static bool send_ble_radar_status_push_to_ble(void);
+
+static bool ble_streaming_allowed(void)
+{
+#if APP_RADAR_BLE_STREAM_AFTER_MQTT_CONNECTED
+    return true;
+#else
+    return !mqtt_manager_is_connected();
+#endif
+}
 
 static void task_watchdog_register_current(const char *task_name)
 {
@@ -108,6 +132,7 @@ static void task_watchdog_reset_current(void)
     }
 }
 
+#if APP_RADAR_INFLUX_ENABLED
 static bool influx_daily_snapshot_changed(const RadarReportSnapshot &currentData)
 {
     if (!gHasLastInfluxDailySnapshot) {
@@ -130,6 +155,7 @@ static bool influx_daily_snapshot_changed(const RadarReportSnapshot &currentData
            currentData.heart_rate != gLastInfluxDailySnapshot.heart_rate ||
            currentData.breath_rate != gLastInfluxDailySnapshot.breath_rate;
 }
+#endif
 
 // Continuous radar data is sent only through the BLE TLV stream channel.
 static bool send_continuous_radar_tlv_to_ble(void)
@@ -217,6 +243,7 @@ void WiFiEvent(TaskWiFiEvent event)
 
 static void configure_boot_button_gpio(void)
 {
+#if RADAR_BOOT_BUTTON_ENABLED
     gpio_config_t config = {};
     config.pin_bit_mask = (1ULL << APP_BOOT_BUTTON_PIN);
     config.mode = GPIO_MODE_INPUT;
@@ -224,10 +251,12 @@ static void configure_boot_button_gpio(void)
     config.pull_down_en = GPIO_PULLDOWN_DISABLE;
     config.intr_type = GPIO_INTR_DISABLE;
     gpio_config(&config);
+#endif
 }
 
 static void configure_led_gpio(void)
 {
+#if RADAR_NETWORK_LED_ENABLED
     ledc_timer_config_t timerConfig = {};
     timerConfig.speed_mode = LEDC_LOW_SPEED_MODE;
     timerConfig.duty_resolution = LEDC_TIMER_8_BIT;
@@ -255,12 +284,17 @@ static void configure_led_gpio(void)
     clearLedConfig.intr_type = GPIO_INTR_DISABLE;
     gpio_config(&clearLedConfig);
     gpio_set_level((gpio_num_t)APP_CONFIG_CLEAR_PIN, 0);
+#endif
 }
 
 static void set_network_led_duty(uint32_t duty)
 {
+#if RADAR_NETWORK_LED_ENABLED
     ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
     ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+#else
+    (void)duty;
+#endif
 }
 
 static void clearStoredConfig(void)
@@ -328,7 +362,9 @@ static bool send_ble_device_info_push_to_ble(void)
     const WiFiManagerSnapshot wifiSnapshot = wifi_manager_get_snapshot();
     const MqttManagerSnapshot mqttSnapshot = mqtt_manager_get_snapshot();
     char mac[24] = {};
+    char mqttUsername[16] = {};
     (void)radar_manager_get_device_mac(mac, sizeof(mac));
+    make_compact_mac(mac, mqttUsername, sizeof(mqttUsername));
 
     std::vector<uint8_t> payload;
     BleProto::appendTlvU8(payload, BleProto::TLV_RESULT_CODE, BleProto::ErrorCode::SUCCESS);
@@ -336,6 +372,9 @@ static bool send_ble_device_info_push_to_ble(void)
     BleProto::appendTlvString(payload, BleProto::TLV_FIRMWARE_VERSION, "esp-idf");
     BleProto::appendTlvString(payload, BleProto::TLV_DEVICE_TYPE, "radar_1.0");
     BleProto::appendTlvString(payload, BleProto::TLV_MAC_ADDRESS, mac);
+    if (mqttUsername[0] != '\0') {
+        BleProto::appendTlvString(payload, BleProto::TLV_MQTT_USERNAME, mqttUsername);
+    }
     if (identity.device_sn != 0ULL) {
         BleProto::appendTlvU64(payload, BleProto::TLV_DEVICE_SN, identity.device_sn);
     }
@@ -362,7 +401,9 @@ static void send_ble_tlv_status(const BleManagerTlvFrame &frame)
     const WiFiManagerSnapshot wifiSnapshot = wifi_manager_get_snapshot();
     const MqttManagerSnapshot mqttSnapshot = mqtt_manager_get_snapshot();
     char mac[24] = {};
+    char mqttUsername[16] = {};
     (void)radar_manager_get_device_mac(mac, sizeof(mac));
+    make_compact_mac(mac, mqttUsername, sizeof(mqttUsername));
 
     std::vector<uint8_t> payload;
     BleProto::appendTlvU8(payload, BleProto::TLV_RESULT_CODE, BleProto::ErrorCode::SUCCESS);
@@ -370,6 +411,9 @@ static void send_ble_tlv_status(const BleManagerTlvFrame &frame)
     BleProto::appendTlvString(payload, BleProto::TLV_FIRMWARE_VERSION, "esp-idf");
     BleProto::appendTlvString(payload, BleProto::TLV_DEVICE_TYPE, "radar_1.0");
     BleProto::appendTlvString(payload, BleProto::TLV_MAC_ADDRESS, mac);
+    if (mqttUsername[0] != '\0') {
+        BleProto::appendTlvString(payload, BleProto::TLV_MQTT_USERNAME, mqttUsername);
+    }
     if (identity.device_sn != 0ULL) {
         BleProto::appendTlvU64(payload, BleProto::TLV_DEVICE_SN, identity.device_sn);
     }
@@ -472,8 +516,45 @@ static uint8_t wifi_encryption_to_ble_security(const char *encryption)
     return 255U;
 }
 
+static void make_compact_mac(const char *mac, char *buffer, size_t bufferSize)
+{
+    if (buffer == nullptr || bufferSize == 0U) {
+        return;
+    }
+
+    size_t out = 0U;
+    if (mac != nullptr) {
+        for (size_t i = 0U; mac[i] != '\0' && out < bufferSize - 1U; ++i) {
+            if (mac[i] != ':') {
+                buffer[out++] = mac[i];
+            }
+        }
+    }
+    buffer[out] = '\0';
+}
+
+static bool start_wifi_monitor_task(void);
+
+static bool ensure_wifi_manager_ready(void)
+{
+    if (wifi_manager_is_initialized()) {
+        return true;
+    }
+
+    if (!wifi_manager_init()) {
+        ESP_LOGE(TAG, "wifi manager lazy init failed");
+        return false;
+    }
+    return true;
+}
+
 static void send_ble_tlv_wifi_scan_result(const BleManagerTlvFrame &frame)
 {
+    if (!ensure_wifi_manager_ready()) {
+        send_ble_tlv_result(frame.cmd, frame.seq, BleProto::ErrorCode::ERR_WIFI_BUSY);
+        return;
+    }
+
     WiFiScanRecord records[16] = {};
     const uint32_t count = wifi_manager_scan_networks(records, 16U);
 
@@ -494,6 +575,11 @@ static void send_ble_tlv_wifi_scan_result(const BleManagerTlvFrame &frame)
 
 static void send_ble_tlv_saved_networks(const BleManagerTlvFrame &frame)
 {
+    if (!ensure_wifi_manager_ready()) {
+        send_ble_tlv_result(frame.cmd, frame.seq, BleProto::ErrorCode::ERR_WIFI_BUSY);
+        return;
+    }
+
     WiFiSavedNetwork networks[8] = {};
     const uint32_t count = wifi_manager_get_saved_networks(networks, 8U);
 
@@ -641,6 +727,10 @@ static void process_ble_tlv_config(const BleManagerTlvFrame &frame)
             send_ble_tlv_result(frame.cmd, frame.seq, BleProto::ErrorCode::ERR_PROTO_PARAM_MISSING);
             break;
         }
+        if (!ensure_wifi_manager_ready()) {
+            send_ble_tlv_result(frame.cmd, frame.seq, BleProto::ErrorCode::ERR_WIFI_BUSY);
+            break;
+        }
         if (!wifi_manager_has_saved_network(ssid)) {
             send_ble_tlv_result(frame.cmd, frame.seq, BleProto::ErrorCode::ERR_WIFI_SSID_NOT_FOUND);
             break;
@@ -700,6 +790,11 @@ void bootButtonMonitorTask(void *parameter)
 {
     (void)parameter;
 
+#if !RADAR_BOOT_BUTTON_ENABLED
+    ESP_LOGI(TAG, "boot button monitor disabled for this board");
+    vTaskDelete(nullptr);
+    return;
+#else
     configure_boot_button_gpio();
     gpio_set_level((gpio_num_t)APP_CONFIG_CLEAR_PIN, 0);
 
@@ -742,12 +837,18 @@ void bootButtonMonitorTask(void *parameter)
 
         radar_sleep_ms(50);
     }
+#endif
 }
 
 void ledControlTask(void *parameter)
 {
     (void)parameter;
 
+#if !RADAR_NETWORK_LED_ENABLED
+    ESP_LOGI(TAG, "network led control disabled for this board");
+    vTaskDelete(nullptr);
+    return;
+#else
     configure_led_gpio();
     set_network_led_duty(0);
     gLastBlinkTimeMs = radar_now_ms();
@@ -803,6 +904,7 @@ void ledControlTask(void *parameter)
 
         radar_sleep_ms(10);
     }
+#endif
 }
 
 void wifiMonitorTask(void *parameter)
@@ -819,7 +921,7 @@ void wifiMonitorTask(void *parameter)
     const WiFiManagerSnapshot initialSnapshot = wifi_manager_get_snapshot();
     if (initialSnapshot.has_credentials != 0U) {
         ESP_LOGI(TAG, "stored wifi credentials found, waiting for background reconnect");
-        // 不再主动调用 wifi_manager_connect()，让后台重连任务负责唯一连接入口
+        // 涓嶅啀涓诲姩璋冪敤 wifi_manager_connect()锛岃鍚庡彴閲嶈繛浠诲姟璐熻矗鍞竴杩炴帴鍏ュ彛
     } else if (APP_WIFI_DEFAULT_SSID[0] != '\0') {
         ESP_LOGI(TAG, "using default wifi credentials from app config");
         (void)wifi_manager_configure_and_connect(APP_WIFI_DEFAULT_SSID, APP_WIFI_DEFAULT_PASSWORD);
@@ -861,6 +963,24 @@ void wifiMonitorTask(void *parameter)
     }
 }
 
+static bool start_wifi_monitor_task(void)
+{
+    if (wifiMonitorTaskHandle != nullptr) {
+        return true;
+    }
+
+    if (xTaskCreate(wifiMonitorTask,
+                    "wifi_monitor_task",
+                    6144,
+                    nullptr,
+                    2,
+                    &wifiMonitorTaskHandle) != pdPASS) {
+        ESP_LOGE(TAG, "failed to create wifi monitor task");
+        return false;
+    }
+    return true;
+}
+
 static void wifi_config_worker_task(void *parameter)
 {
     (void)parameter;
@@ -884,6 +1004,16 @@ static void wifi_config_worker_task(void *parameter)
         }
 
         ESP_LOGI(TAG, "processing async wifi config ssid=%s", request.ssid);
+        if (!ensure_wifi_manager_ready()) {
+            std::vector<uint8_t> payload;
+            BleProto::appendTlvU8(payload, BleProto::TLV_RESULT_CODE, BleProto::ErrorCode::ERR_WIFI_BUSY);
+            BleProto::appendTlvString(payload, BleProto::TLV_SSID, request.ssid);
+            (void)ble_manager_send_tlv_frame(request.cmd,
+                                             request.seq,
+                                             payload.data(),
+                                             static_cast<uint16_t>(payload.size()));
+            continue;
+        }
         const bool connected = wifi_manager_configure_and_connect(request.ssid, request.password);
 
         std::vector<uint8_t> payload;
@@ -901,6 +1031,9 @@ static void wifi_config_worker_task(void *parameter)
                                          request.seq,
                                          payload.data(),
                                          static_cast<uint16_t>(payload.size()));
+        if (connected) {
+            (void)start_wifi_monitor_task();
+        }
         sendStatusToBLE();
     }
 }
@@ -935,18 +1068,19 @@ void bleConfigTask(void *parameter)
             // Send one TLV frame immediately after reconnect when continuous mode is enabled.
             if (lastConnected == 0U && bleSnapshot.connected != 0U &&
                 gContinuousSendEnabled &&
-                !wifi_manager_is_connecting()) {
+                !wifi_manager_is_connecting() &&
+                ble_streaming_allowed()) {
                 ESP_LOGI(TAG, "BLE reconnected, sending initial continuous frame");
                 gLastContinuousCheckMs = radar_now_ms();
                 (void)send_continuous_radar_tlv_to_ble();
             }
-            // 去掉断连时自动清零 gContinuousSendEnabled 的逻辑
+            // Keep continuous mode unchanged across BLE reconnects.
             // if (lastConnected != 0U && bleSnapshot.connected == 0U) {
             //     gContinuousSendEnabled = false;
             // }
             lastConnected = bleSnapshot.connected;
             lastNotifyEnabled = bleSnapshot.notify_enabled;
-            // WiFi 连接中时降频发送 BLE 状态包
+            // Reduce BLE status traffic while WiFi is connecting.
             if (!wifi_manager_is_connecting()) {
                 sendStatusToBLE();
             }
@@ -954,7 +1088,8 @@ void bleConfigTask(void *parameter)
 
         if (gContinuousSendEnabled &&
             ble_manager_is_client_connected() &&
-            !wifi_manager_is_connecting()) {
+            !wifi_manager_is_connecting() &&
+            ble_streaming_allowed()) {
             const uint64_t nowMs = radar_now_ms();
             if (gLastContinuousCheckMs == 0U ||
                 (nowMs - gLastContinuousCheckMs) >= gContinuousSendIntervalMs) {
@@ -1018,7 +1153,7 @@ static void radar_status_task(void *parameter)
     (void)parameter;
     task_watchdog_register_current("radar_status_task");
 
-    // 使用 static 变量减少栈占用
+    // Use static storage to reduce stack usage.
     static RadarReportSnapshot snapshot = {};
     static RadarChangeFlags changeFlags = {};
     static SystemStateSnapshot systemState = {};
@@ -1029,27 +1164,32 @@ static void radar_status_task(void *parameter)
     while (true) {
         task_watchdog_reset_current();
         
-        // 每轮重新赋值
+        // Refresh snapshots on each loop.
         snapshot = radar_manager_get_report_snapshot(10000);
         changeFlags = radar_manager_get_change_flags();
         systemState = system_state_get_snapshot();
         bleState = ble_manager_get_snapshot();
         wifiState = wifi_manager_get_snapshot();
         mqttState = mqtt_manager_get_snapshot();
+        const uint32_t deviceSnHi = static_cast<uint32_t>(systemState.device_sn >> 32);
+        const uint32_t deviceSnLo = static_cast<uint32_t>(systemState.device_sn & 0xFFFFFFFFULL);
+        const uint32_t uptimeMs = static_cast<uint32_t>(systemState.uptime_ms);
+        const uint32_t sampleAgeMs = static_cast<uint32_t>(snapshot.sample_age_ms);
 
         ESP_LOGI(TAG,
-                 "system phase=%d net=%d dev=%u sn=%" PRIu64 " radar=%u tasks=%u ble=%u wifi=%u mqtt=%u err=%u uptime=%" PRIu64 "ms | ble init=%u adv=%u conn=%u notify=%u name=%s | wifi state=%d conn=%u creds=%u retry=%u ssid=%s | mqtt state=%d conn=%u cfg=%u retry=%u | radar uart=%s fresh=%s changed=%s person=%s bed=%s vitals=%s sample_age=%" PRIu64 "ms presence=%u motion=%u dist=%u hr=%.1f rr=%.1f sleep=%u body=%u abnormal=%u",
+                 "system phase=%d net=%d dev=%u sn=0x%08x%08x radar=%u tasks=%u ble=%u wifi=%u mqtt=%u err=%u uptime=%ums | ble init=%u adv=%u conn=%u notify=%u name=%s | wifi state=%d conn=%u creds=%u retry=%u ssid=%s | mqtt state=%d conn=%u cfg=%u retry=%u | radar uart=%s fresh=%s changed=%s person=%s bed=%s vitals=%s sample_age=%ums presence=%u motion=%u dist=%u hr=%.1f rr=%.1f sleep=%u body=%u abnormal=%u",
                  (int)systemState.phase,
                  (int)systemState.network_status,
                  (unsigned)systemState.current_device_id,
-                 systemState.device_sn,
+                 (unsigned)deviceSnHi,
+                 (unsigned)deviceSnLo,
                  static_cast<unsigned>(systemState.radar_ready),
                  static_cast<unsigned>(systemState.tasks_ready),
                  static_cast<unsigned>(systemState.ble_ready),
                  static_cast<unsigned>(systemState.wifi_ready),
                  static_cast<unsigned>(systemState.mqtt_ready),
                  static_cast<unsigned>(systemState.error),
-                 systemState.uptime_ms,
+                 (unsigned)uptimeMs,
                  static_cast<unsigned>(bleState.initialized),
                  static_cast<unsigned>(bleState.advertising),
                  static_cast<unsigned>(bleState.connected),
@@ -1070,7 +1210,7 @@ static void radar_status_task(void *parameter)
                  snapshot.has_person ? "yes" : "no",
                  snapshot.bed_occupied ? "yes" : "no",
                  snapshot.has_valid_vitals ? "yes" : "no",
-                 (uint64_t)snapshot.sample_age_ms,
+                 (unsigned)sampleAgeMs,
                  static_cast<unsigned>(snapshot.presence),
                  static_cast<unsigned>(snapshot.motion),
                  static_cast<unsigned>(snapshot.distance),
@@ -1080,7 +1220,7 @@ static void radar_status_task(void *parameter)
                  static_cast<unsigned>(snapshot.body_movement),
                  static_cast<unsigned>(snapshot.abnormal_state));
 
-        // 栈水位日志：进入重分支前
+        // 鏍堟按浣嶆棩蹇楋細杩涘叆閲嶅垎鏀墠
         if (changeFlags.any_changed) {
             ESP_LOGI(TAG, "radar_status_task watermark before publish=%u words",
                      (unsigned)uxTaskGetStackHighWaterMark(nullptr));
@@ -1112,7 +1252,7 @@ static void radar_status_task(void *parameter)
             radar_manager_mark_snapshot_consumed();
         }
 
-        if (ble_manager_is_client_connected()) {
+        if (ble_manager_is_client_connected() && ble_streaming_allowed()) {
             (void)send_ble_radar_status_push_to_ble();
         }
 
@@ -1152,6 +1292,7 @@ static void radar_status_task(void *parameter)
             task_watchdog_reset_current();
         }
 
+#if APP_RADAR_INFLUX_ENABLED
         const bool dailyChanged = influx_daily_snapshot_changed(snapshot);
         const bool dailyForceDue = (gLastInfluxDailySendMs == 0U) ||
                                    ((nowMs - gLastInfluxDailySendMs) >= kInfluxDailyForceSendIntervalMs);
@@ -1180,6 +1321,7 @@ static void radar_status_task(void *parameter)
             gLastInfluxSleepSendMs = radar_now_ms();
             task_watchdog_reset_current();
         }
+#endif
 
         radar_sleep_ms(5000);
     }
@@ -1189,13 +1331,22 @@ static void radar_analysis_task(void *parameter)
 {
     (void)parameter;
 
-    UnifiedSignalProvider signalProvider;
-    SimpleEmotionAnalyzer emotionAnalyzer;
-    SleepAnalyzer sleepAnalyzer;
+    static UnifiedSignalProvider signalProvider;
+    static SimpleEmotionAnalyzer emotionAnalyzer;
+    static SleepAnalyzer sleepAnalyzer;
+    uint64_t lastStackLogMs = 0U;
     task_watchdog_register_current("radar_analysis_task");
 
     while (true) {
         task_watchdog_reset_current();
+        const uint64_t nowMs = radar_now_ms();
+        if (lastStackLogMs == 0U || (nowMs - lastStackLogMs) >= kAnalysisStackLogIntervalMs) {
+            ESP_LOGI(TAG,
+                     "radar_analysis_task watermark=%u words",
+                     (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+            lastStackLogMs = nowMs;
+        }
+
         const SensorData currentData = radar_manager_get_sensor_data();
         const bool hasVitalSample = (currentData.heart_valid != 0U) || (currentData.breath_valid != 0U);
         if (!hasVitalSample) {
@@ -1280,6 +1431,7 @@ static void radar_analysis_task(void *parameter)
         analysisSnapshot.valid = 1U;
         radar_manager_update_analysis_snapshot(&analysisSnapshot);
 
+#if APP_RADAR_LOGS_ENABLED
         ESP_LOGI(TAG,
                  "analysis emotion=%s sleep=%s hr=%.1f rr=%.1f stress=%.1f relax=%.1f",
                  EmotionOutput::toBrief(emotionResult).c_str(),
@@ -1288,6 +1440,7 @@ static void radar_analysis_task(void *parameter)
                  rrData.rateSmoothed,
                  emotionResult.stressLevel,
                  emotionResult.relaxationLevel);
+#endif
 
         radar_sleep_ms(1000);
     }
@@ -1319,69 +1472,6 @@ bool tasks_manager_init(void)
     ESP_LOGI(TAG, "initializing tasks manager");
     setNetworkStatus(NET_INITIAL);
 
-    if (radarCommandTaskHandle == nullptr) {
-        xTaskCreate(radar_command_task,
-                    "radar_command_task",
-                    4096,
-                    nullptr,
-                    4,
-                    &radarCommandTaskHandle);
-    }
-
-    if (radarStatusTaskHandle == nullptr) {
-        xTaskCreate(radar_status_task,
-                    "radar_status_task",
-                    8192,  // 从 4096 增加到 8192，因为任务需要多个 snapshot 和 MQTT/Influx buffer
-                    nullptr,
-                    2,
-                    &radarStatusTaskHandle);
-    }
-
-    if (radarAnalysisTaskHandle == nullptr) {
-        xTaskCreate(radar_analysis_task,
-                    "radar_analysis_task",
-                    8192,
-                    nullptr,
-                    3,
-                    &radarAnalysisTaskHandle);
-    }
-
-    if (deviceConsoleTaskHandle == nullptr) {
-        xTaskCreate(device_console_task,
-                    "device_console_task",
-                    4096,
-                    nullptr,
-                    1,
-                    &deviceConsoleTaskHandle);
-    }
-
-    if (bootButtonTaskHandle == nullptr) {
-        xTaskCreate(bootButtonMonitorTask,
-                    "boot_button_task",
-                    4096,
-                    nullptr,
-                    2,
-                    &bootButtonTaskHandle);
-    }
-
-    if (ledControlTaskHandle == nullptr) {
-        xTaskCreate(ledControlTask,
-                    "led_control_task",
-                    3072,
-                    nullptr,
-                    1,
-                    &ledControlTaskHandle);
-    }
-
-    if (wifiMonitorTaskHandle == nullptr) {
-        xTaskCreate(wifiMonitorTask,
-                    "wifi_monitor_task",
-                    8192,  // 从 4096 增加到 8192，避免栈溢出
-                    nullptr,
-                    2,
-                    &wifiMonitorTaskHandle);
-    }
-
     if (wifiConfigRequestQueue == nullptr) {
         wifiConfigRequestQueue = xQueueCreate(1, sizeof(WiFiConfigRequest));
         if (wifiConfigRequestQueue == nullptr) {
@@ -1390,23 +1480,106 @@ bool tasks_manager_init(void)
         }
     }
 
-    if (wifiConfigWorkerTaskHandle == nullptr) {
-        xTaskCreate(wifi_config_worker_task,
-                    "wifi_config_worker",
-                    8192,
-                    nullptr,
-                    2,
-                    &wifiConfigWorkerTaskHandle);
+    if (bleConfigTaskHandle == nullptr) {
+        if (xTaskCreate(bleConfigTask,
+                        "ble_config_task",
+                        6144,
+                        nullptr,
+                        4,
+                        &bleConfigTaskHandle) != pdPASS) {
+            ESP_LOGE(TAG, "failed to create ble config task");
+            return false;
+        }
     }
 
-    if (bleConfigTaskHandle == nullptr) {
-        xTaskCreate(bleConfigTask,
-                    "ble_config_task",
-                    8192,  // 从 4096 增加到 8192，避免栈溢出
+    if (!start_wifi_monitor_task()) {
+        ESP_LOGE(TAG, "failed to start wifi monitor task");
+        return false;
+    }
+
+    if (radarCommandTaskHandle == nullptr) {
+        if (xTaskCreate(radar_command_task,
+                        "radar_command_task",
+                        4096,
+                        nullptr,
+                        4,
+                        &radarCommandTaskHandle) != pdPASS) {
+            ESP_LOGE(TAG, "failed to create radar command task");
+            return false;
+        }
+    }
+
+    if (radarStatusTaskHandle == nullptr) {
+        if (xTaskCreate(radar_status_task,
+                        "radar_status_task",
+                        6144,
+                        nullptr,
+                        2,
+                        &radarStatusTaskHandle) != pdPASS) {
+            ESP_LOGE(TAG, "failed to create radar status task");
+            return false;
+        }
+    }
+
+    if (radarAnalysisTaskHandle == nullptr) {
+        if (xTaskCreate(radar_analysis_task,
+                        "radar_analysis_task",
+                        8192,
+                        nullptr,
+                        3,
+                        &radarAnalysisTaskHandle) != pdPASS) {
+            ESP_LOGE(TAG, "failed to create radar analysis task");
+            return false;
+        }
+    }
+
+    if (deviceConsoleTaskHandle == nullptr) {
+        if (xTaskCreate(device_console_task,
+                        "device_console_task",
+                        4096,
+                        nullptr,
+                        1,
+                        &deviceConsoleTaskHandle) != pdPASS) {
+            ESP_LOGE(TAG, "failed to create device console task");
+            return false;
+        }
+    }
+
+#if RADAR_BOOT_BUTTON_ENABLED
+    if (bootButtonTaskHandle == nullptr) {
+        xTaskCreate(bootButtonMonitorTask,
+                    "boot_button_task",
+                    4096,
+                    nullptr,
+                    2,
+                    &bootButtonTaskHandle);
+    }
+#endif
+
+#if RADAR_NETWORK_LED_ENABLED
+    if (ledControlTaskHandle == nullptr) {
+        xTaskCreate(ledControlTask,
+                    "led_control_task",
+                    3072,
                     nullptr,
                     1,
-                    &bleConfigTaskHandle);
+                    &ledControlTaskHandle);
     }
+#endif
+
+
+    if (wifiConfigWorkerTaskHandle == nullptr) {
+        if (xTaskCreate(wifi_config_worker_task,
+                        "wifi_config_worker",
+                        6144,
+                        nullptr,
+                        1,
+                        &wifiConfigWorkerTaskHandle) != pdPASS) {
+            ESP_LOGE(TAG, "failed to create wifi config worker task");
+            return false;
+        }
+    }
+
 
     tasksInitialized = true;
     system_state_set_tasks_ready(1U);

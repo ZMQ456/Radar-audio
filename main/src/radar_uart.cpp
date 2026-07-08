@@ -1,6 +1,7 @@
 #include "radar_uart.h"
 
 #include <inttypes.h>
+#include <cstdint>
 #include <cstring>
 
 #include "driver/uart.h"
@@ -257,7 +258,7 @@ bool radar_parse_frame(const uint8_t *frame, size_t frame_len)
     sensorData.breath_valid = (sensorData.breath_rate >= 0.1f && sensorData.breath_rate <= 60.0f);
 
     ESP_LOGI(TAG,
-             "sensor presence=%u motion=%u dist=%u hr=%.1f rr=%.1f sleep=%u body=%u updated=%" PRIu64,
+             "sensor presence=%u motion=%u dist=%u hr=%.1f rr=%.1f sleep=%u body=%u updated_ms=%u",
              sensorData.presence,
              sensorData.motion,
              sensorData.distance,
@@ -265,7 +266,7 @@ bool radar_parse_frame(const uint8_t *frame, size_t frame_len)
              sensorData.breath_rate,
              sensorData.sleep_state,
              sensorData.body_movement,
-             sensorData.last_update_ms);
+             (unsigned)static_cast<uint32_t>(sensorData.last_update_ms));
     return true;
 }
 

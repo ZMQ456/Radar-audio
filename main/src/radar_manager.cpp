@@ -1,6 +1,7 @@
 #include "radar_manager.h"
 
 #include <cstdio>
+#include <cstdint>
 #include <cstring>
 
 #include "device_identity.h"
@@ -33,6 +34,31 @@ static uint32_t calculate_crc32(const uint8_t *data, size_t length)
         }
     }
     return ~crc;
+}
+
+static bool format_u64_decimal(uint64_t value, char *buffer, size_t buffer_size)
+{
+    if (buffer == nullptr || buffer_size == 0U) {
+        return false;
+    }
+
+    char reversed[21] = {};
+    size_t len = 0U;
+    do {
+        reversed[len++] = static_cast<char>('0' + (value % 10ULL));
+        value /= 10ULL;
+    } while (value != 0ULL && len < sizeof(reversed));
+
+    if ((len + 1U) > buffer_size) {
+        buffer[0] = '\0';
+        return false;
+    }
+
+    for (size_t i = 0U; i < len; ++i) {
+        buffer[i] = reversed[len - 1U - i];
+    }
+    buffer[len] = '\0';
+    return true;
 }
 
 bool initRadarManager(void)
@@ -342,11 +368,16 @@ uint32_t radar_manager_generate_device_hash(void)
     compactMac[outIndex] = '\0';
 
     const DeviceIdentity identity = device_identity_get();
+    char deviceSn[21] = {};
+    if (!format_u64_decimal(identity.device_sn, deviceSn, sizeof(deviceSn))) {
+        return 0U;
+    }
+
     char hashInput[96] = {};
     std::snprintf(hashInput,
                   sizeof(hashInput),
-                  "SN%llu|%s",
-                  static_cast<unsigned long long>(identity.device_sn),
+                  "SN%s|%s",
+                  deviceSn,
                   compactMac);
 
     const uint32_t hash = calculate_crc32(reinterpret_cast<const uint8_t *>(hashInput),
@@ -366,10 +397,15 @@ bool radar_manager_get_device_name(char *buffer, size_t buffer_size)
 
     const DeviceIdentity identity = device_identity_get();
     if (identity.device_sn != 0ULL) {
+        char deviceSn[21] = {};
+        if (!format_u64_decimal(identity.device_sn, deviceSn, sizeof(deviceSn))) {
+            buffer[0] = '\0';
+            return false;
+        }
         std::snprintf(buffer,
                       buffer_size,
-                      "Radar_%llu",
-                      static_cast<unsigned long long>(identity.device_sn));
+                      "Radar_%s",
+                      deviceSn);
         return true;
     }
 
@@ -400,10 +436,15 @@ bool radar_manager_get_default_mqtt_client_id(char *buffer, size_t buffer_size)
 
     const DeviceIdentity identity = device_identity_get();
     if (identity.device_sn != 0ULL) {
+        char deviceSn[21] = {};
+        if (!format_u64_decimal(identity.device_sn, deviceSn, sizeof(deviceSn))) {
+            buffer[0] = '\0';
+            return false;
+        }
         std::snprintf(buffer,
                       buffer_size,
-                      "espidf-radar-%llu",
-                      static_cast<unsigned long long>(identity.device_sn));
+                      "espidf-radar-%s",
+                      deviceSn);
         return true;
     }
 

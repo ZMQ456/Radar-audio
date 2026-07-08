@@ -5,6 +5,7 @@
 #include "application.h"
 #include "button.h"
 #include "config.h"
+#include "app_config.h"
 #include "mcp_server.h"
 #include "lamp_controller.h"
 #include "led/single_led.h"
@@ -70,7 +71,7 @@ class CompactWifiBoardLCD : public WifiBoard {
 private:
  
     Button boot_button_;
-    LcdDisplay* display_;
+    Display* display_;
     i2c_master_bus_handle_t codec_i2c_bus_ = nullptr;
     TaskHandle_t radar_network_monitor_task_ = nullptr;
     WiFiManagerState last_radar_wifi_state_ = WIFI_MANAGER_IDLE;
@@ -88,7 +89,7 @@ private:
         if (radar_network_monitor_task_ != nullptr) {
             return;
         }
-        xTaskCreate(RadarNetworkMonitorTask, "radar_net_mon", 4096, this, 4, &radar_network_monitor_task_);
+        xTaskCreate(RadarNetworkMonitorTask, "radar_net_mon", 3072, this, 4, &radar_network_monitor_task_);
     }
 
     void PublishRadarWifiState(const WiFiManagerSnapshot& snapshot) {
@@ -128,6 +129,7 @@ private:
     }
 
     void EnterRadarBleConfigMode() {
+        ESP_LOGI(TAG, "enter Radar BLE config mode");
         in_config_mode_ = true;
         Application::GetInstance().SetDeviceState(kDeviceStateWifiConfiguring);
         OnNetworkEvent(NetworkEvent::WifiConfigModeEnter);
@@ -157,6 +159,7 @@ private:
     }
 
     void InitializeSpi() {
+#if APP_DISPLAY_ENABLED
         spi_bus_config_t buscfg = {};
         buscfg.mosi_io_num = DISPLAY_MOSI_PIN;
         buscfg.miso_io_num = GPIO_NUM_NC;
@@ -165,9 +168,13 @@ private:
         buscfg.quadhd_io_num = GPIO_NUM_NC;
         buscfg.max_transfer_sz = DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t);
         ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &buscfg, SPI_DMA_CH_AUTO));
+#else
+        ESP_LOGI(TAG, "Display disabled, skip SPI init");
+#endif
     }
 
     void InitializeLcdDisplay() {
+#if APP_DISPLAY_ENABLED
         esp_lcd_panel_io_handle_t panel_io = nullptr;
         esp_lcd_panel_handle_t panel = nullptr;
         // 液晶屏控制IO初始化
@@ -211,6 +218,11 @@ private:
 #endif
         display_ = new SpiLcdDisplay(panel_io, panel,
                                     DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+#else
+        static NoDisplay no_display;
+        display_ = &no_display;
+        ESP_LOGI(TAG, "Display disabled, using NoDisplay");
+#endif
     }
 
     void InitializeButtons() {
@@ -237,9 +249,11 @@ public:
         InitializeCodecI2c();
         InitializeButtons();
         InitializeTools();
+#if APP_DISPLAY_ENABLED
         if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
             GetBacklight()->RestoreBrightness();
         }
+#endif
         
     }
 
@@ -270,14 +284,17 @@ public:
     }
 
     virtual Backlight* GetBacklight() override {
+#if APP_DISPLAY_ENABLED
         if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
             static PwmBacklight backlight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);
             return &backlight;
         }
+#endif
         return nullptr;
     }
 
     virtual void StartNetwork() override {
+        ESP_LOGI(TAG, "StartNetwork uses Radar BLE WiFi bridge");
         OnNetworkEvent(NetworkEvent::Connecting, "Radar BLE WiFi");
         if (!radar_bootstrap_is_started()) {
             ESP_LOGE(TAG, "Radar services are not started");

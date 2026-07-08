@@ -4,9 +4,9 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "device_identity.h"
 #include "esp_err.h"
 #include "esp_event.h"
+#include "esp_http_client.h"
 #include "esp_log.h"
 #include "mbedtls/md.h"
 #include "mqtt_client.h"
@@ -34,46 +34,48 @@ static char gMqttOtaProgressTopic[128] = {};
 static char gMqttOtaResultTopic[128] = {};
 static bool gOtaBootResultChecked = false;
 static bool gOtaExecutionRequested = false;
+static int gMqttSubscribeMsgId = -1;
+static int gMqttOtaSubscribeMsgId = -1;
+static bool gMqttMainSubscribeAcked = false;
+static bool gMqttInitialReportsSent = false;
+static char gMqttPrimaryUri[128] = {};
+static char gMqttFallbackUri[128] = {};
+static bool gMqttUsingFallback = false;
+static bool gMqttLastAttemptFailed = false;
+static bool gMqttRegisterSucceeded = false;
+static uint64_t gMqttLastRegisterAttemptMs = 0U;
 
-// 生成 payload 中使用的 deviceId（使用 device_sn，和 Arduino 一致）
-static void mqtt_manager_make_payload_device_id(char *buffer, size_t buffer_size)
+#ifndef APP_MQTT_FALLBACK_BROKER_URI
+#define APP_MQTT_FALLBACK_BROKER_URI ""
+#endif
+
+#ifndef APP_MQTT_AUTO_REGISTER_ENABLED
+#define APP_MQTT_AUTO_REGISTER_ENABLED 0
+#endif
+
+#ifndef APP_MQTT_REGISTER_API_URL
+#define APP_MQTT_REGISTER_API_URL ""
+#endif
+
+#ifndef APP_MQTT_REGISTER_FALLBACK_API_URL
+#define APP_MQTT_REGISTER_FALLBACK_API_URL ""
+#endif
+
+#ifndef APP_MQTT_REGISTER_AUTH_HEADER
+#define APP_MQTT_REGISTER_AUTH_HEADER ""
+#endif
+
+// Enjoy-iot uses the compact WiFi STA MAC as DeviceName/DN.
+static bool mqtt_manager_make_compact_mac(char *buffer, size_t buffer_size)
 {
     if (buffer == nullptr || buffer_size == 0U) {
-        return;
-    }
-
-    const DeviceIdentity identity = device_identity_get();
-    std::snprintf(buffer,
-                  buffer_size,
-                  "%llu",
-                  static_cast<unsigned long long>(identity.device_sn));
-}
-
-static constexpr uint32_t MQTT_RECONNECT_INTERVAL_MS = 5000;
-static constexpr const char *MQTT_PRODUCT_KEY = "dEkr5BkkXTFZFBdR";
-static constexpr const char *MQTT_DEVICE_MODEL = "radar_1.0";
-static constexpr const char *MQTT_PRODUCT_SECRET = "2e7957febfcb48b08a1c69b8deb56738";
-
-static void mqtt_manager_make_device_name(char *buffer, size_t buffer_size)
-{
-    if (buffer == nullptr || buffer_size == 0U) {
-        return;
-    }
-
-    const DeviceIdentity identity = device_identity_get();
-    if (identity.device_sn != 0ULL) {
-        std::snprintf(buffer,
-                      buffer_size,
-                      "%llu",
-                      static_cast<unsigned long long>(identity.device_sn));
-        return;
+        return false;
     }
 
     char mac[24] = {};
     if (!radar_manager_get_device_mac(mac, sizeof(mac))) {
-        std::strncpy(buffer, "unknown", buffer_size - 1U);
-        buffer[buffer_size - 1U] = '\0';
-        return;
+        buffer[0] = '\0';
+        return false;
     }
 
     size_t out = 0U;
@@ -83,6 +85,34 @@ static void mqtt_manager_make_device_name(char *buffer, size_t buffer_size)
         }
     }
     buffer[out] = '\0';
+    return out > 0U;
+}
+
+static void mqtt_manager_make_payload_device_id(char *buffer, size_t buffer_size)
+{
+    if (!mqtt_manager_make_compact_mac(buffer, buffer_size)) {
+        std::strncpy(buffer, "unknown", buffer_size - 1U);
+        buffer[buffer_size - 1U] = '\0';
+    }
+}
+
+static constexpr uint32_t MQTT_RECONNECT_INTERVAL_MS = 30000;
+static constexpr const char *MQTT_PRODUCT_KEY = "dEkr5BkkXTFZFBdR";
+static constexpr const char *MQTT_DEVICE_MODEL = "radar_1.0";
+static constexpr const char *MQTT_PRODUCT_SECRET = "2e7957febfcb48b08a1c69b8deb56738";
+
+static void mqtt_manager_refresh_enjoy_iot_identity(void);
+
+static void mqtt_manager_make_device_name(char *buffer, size_t buffer_size)
+{
+    if (buffer == nullptr || buffer_size == 0U) {
+        return;
+    }
+
+    if (!mqtt_manager_make_compact_mac(buffer, buffer_size)) {
+        std::strncpy(buffer, "unknown", buffer_size - 1U);
+        buffer[buffer_size - 1U] = '\0';
+    }
 }
 
 static void mqtt_manager_make_password(const char *client_id, char *buffer, size_t buffer_size)
@@ -109,6 +139,92 @@ static void mqtt_manager_make_password(const char *client_id, char *buffer, size
         std::snprintf(buffer + (i * 2U), buffer_size - (i * 2U), "%02x", digest[i]);
     }
     buffer[32] = '\0';
+}
+
+static bool mqtt_manager_register_device_with_url(const char *url)
+{
+    if (url == nullptr || url[0] == '\0' ||
+        APP_MQTT_REGISTER_AUTH_HEADER[0] == '\0' ||
+        gMqttUsername[0] == '\0' ||
+        gMqttPassword[0] == '\0') {
+        return false;
+    }
+
+    char body[128] = {};
+    std::snprintf(body,
+                  sizeof(body),
+                  "{\"user_id\":\"%s\",\"password\":\"%s\"}",
+                  gMqttUsername,
+                  gMqttPassword);
+
+    esp_http_client_config_t config = {};
+    config.url = url;
+    config.method = HTTP_METHOD_POST;
+    config.timeout_ms = 8000;
+    config.keep_alive_enable = false;
+
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (client == nullptr) {
+        ESP_LOGE(TAG, "mqtt register http client init failed");
+        return false;
+    }
+
+    esp_http_client_set_header(client, "Content-Type", "application/json");
+    esp_http_client_set_header(client, "Authorization", APP_MQTT_REGISTER_AUTH_HEADER);
+    esp_http_client_set_header(client, "Connection", "close");
+    esp_http_client_set_post_field(client, body, std::strlen(body));
+
+    const esp_err_t err = esp_http_client_perform(client);
+    const int status = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+
+    const bool ok = err == ESP_OK &&
+                    (status == 200 || status == 201 || status == 204 || status == 400 || status == 409);
+    ESP_LOGI(TAG,
+             "mqtt register url=%s user=%s status=%d err=%s ok=%s",
+             url,
+             gMqttUsername,
+             status,
+             esp_err_to_name(err),
+             ok ? "yes" : "no");
+    return ok;
+}
+
+static bool mqtt_manager_register_device_once()
+{
+#if !APP_MQTT_AUTO_REGISTER_ENABLED
+    return true;
+#else
+    if (gMqttRegisterSucceeded) {
+        return true;
+    }
+
+    const uint64_t nowMs = radar_now_ms();
+    if (gMqttLastRegisterAttemptMs != 0U &&
+        (nowMs - gMqttLastRegisterAttemptMs) < MQTT_RECONNECT_INTERVAL_MS) {
+        return false;
+    }
+
+    gMqttLastRegisterAttemptMs = nowMs;
+    mqtt_manager_refresh_enjoy_iot_identity();
+
+    ESP_LOGI(TAG, "mqtt register attempt user=%s client_id=%s", gMqttUsername, gMqttState.client_id);
+    if (mqtt_manager_register_device_with_url(APP_MQTT_REGISTER_API_URL)) {
+        gMqttRegisterSucceeded = true;
+        return true;
+    }
+
+    if (APP_MQTT_REGISTER_FALLBACK_API_URL[0] != '\0' &&
+        std::strcmp(APP_MQTT_REGISTER_FALLBACK_API_URL, APP_MQTT_REGISTER_API_URL) != 0) {
+        if (mqtt_manager_register_device_with_url(APP_MQTT_REGISTER_FALLBACK_API_URL)) {
+            gMqttRegisterSucceeded = true;
+            return true;
+        }
+    }
+
+    ESP_LOGW(TAG, "mqtt register failed; mqtt connect will continue");
+    return false;
+#endif
 }
 
 static void mqtt_manager_refresh_enjoy_iot_identity(void)
@@ -554,6 +670,11 @@ static void mqtt_manager_handle_downlink(const char *topic, const char *payload)
         return;
     }
 
+    if (std::strcmp(method, "thing.event.property.post_reply") == 0) {
+        ESP_LOGD(TAG, "mqtt property post reply id=%s", id);
+        return;
+    }
+
     if (std::strncmp(method, "thing.service.", 14) == 0) {
         (void)mqtt_manager_publish_reply(topic, id, method, 0, "{\"success\":true}");
         return;
@@ -568,6 +689,42 @@ static void mqtt_manager_set_state_internal(MqttManagerState state)
     gMqttState.last_state_change_ms = radar_now_ms();
 }
 
+static void mqtt_manager_copy_uri(char *target, size_t target_size, const char *source)
+{
+    if (target == nullptr || target_size == 0U) {
+        return;
+    }
+    if (source == nullptr) {
+        target[0] = '\0';
+        return;
+    }
+    std::strncpy(target, source, target_size - 1U);
+    target[target_size - 1U] = '\0';
+}
+
+static bool mqtt_manager_has_fallback_uri()
+{
+    return gMqttFallbackUri[0] != '\0' &&
+           gMqttPrimaryUri[0] != '\0' &&
+           std::strcmp(gMqttFallbackUri, gMqttPrimaryUri) != 0;
+}
+
+static void mqtt_manager_select_next_uri_after_failure()
+{
+    if (!mqtt_manager_has_fallback_uri()) {
+        return;
+    }
+
+    gMqttUsingFallback = !gMqttUsingFallback;
+    mqtt_manager_copy_uri(gMqttState.uri,
+                          sizeof(gMqttState.uri),
+                          gMqttUsingFallback ? gMqttFallbackUri : gMqttPrimaryUri);
+    ESP_LOGW(TAG,
+             "mqtt switch broker after failed attempt uri=%s fallback=%u",
+             gMqttState.uri,
+             (unsigned)gMqttUsingFallback);
+}
+
 static void mqtt_event_handler(void *handler_args,
                                esp_event_base_t base,
                                int32_t event_id,
@@ -580,31 +737,57 @@ static void mqtt_event_handler(void *handler_args,
     switch ((esp_mqtt_event_id_t)event_id) {
     case MQTT_EVENT_CONNECTED:
         gMqttState.connected = 1U;
+        gMqttLastAttemptFailed = false;
+        gMqttMainSubscribeAcked = false;
+        gMqttInitialReportsSent = false;
         mqtt_manager_set_state_internal(MQTT_MANAGER_CONNECTED);
-        ESP_LOGI(TAG, "mqtt connected");
+        ESP_LOGI(TAG, "mqtt connected uri=%s fallback=%u", gMqttState.uri, (unsigned)gMqttUsingFallback);
         if (gMqttSubscribeTopic[0] != '\0') {
-            esp_mqtt_client_subscribe(gMqttClient, gMqttSubscribeTopic, 1);
-            ESP_LOGI(TAG, "mqtt subscribed topic=%s", gMqttSubscribeTopic);
+            gMqttSubscribeMsgId = esp_mqtt_client_subscribe(gMqttClient, gMqttSubscribeTopic, 0);
+            ESP_LOGI(TAG, "mqtt subscribe topic=%s msg_id=%d", gMqttSubscribeTopic, gMqttSubscribeMsgId);
         }
         if (gMqttOtaUpgradeTopic[0] != '\0') {
-            esp_mqtt_client_subscribe(gMqttClient, gMqttOtaUpgradeTopic, 1);
-            ESP_LOGI(TAG, "mqtt subscribed ota topic=%s", gMqttOtaUpgradeTopic);
+            gMqttOtaSubscribeMsgId = esp_mqtt_client_subscribe(gMqttClient, gMqttOtaUpgradeTopic, 0);
+            ESP_LOGI(TAG, "mqtt subscribe ota topic=%s msg_id=%d", gMqttOtaUpgradeTopic, gMqttOtaSubscribeMsgId);
         }
-        (void)mqtt_manager_publish_online();
-        (void)mqtt_manager_publish_ota_version_report();
-        if (!gOtaBootResultChecked) {
-            gOtaBootResultChecked = true;
-            (void)ota_manager_check_pending_result(mqtt_manager_ota_progress_callback,
-                                                   mqtt_manager_ota_result_callback);
+        break;
+    case MQTT_EVENT_SUBSCRIBED:
+        ESP_LOGI(TAG, "mqtt subscribed ack msg_id=%d", event->msg_id);
+        if (event->msg_id == gMqttSubscribeMsgId) {
+            gMqttMainSubscribeAcked = true;
+            ESP_LOGI(TAG,
+                     "mqtt gateway registration prerequisites ready product_key=%s device_name=%s model=%s topic=%s",
+                     MQTT_PRODUCT_KEY,
+                     gMqttDeviceName,
+                     MQTT_DEVICE_MODEL,
+                     gMqttSubscribeTopic);
+            if (!gMqttInitialReportsSent) {
+                gMqttInitialReportsSent = true;
+                (void)mqtt_manager_publish_online();
+                (void)mqtt_manager_publish_ota_version_report();
+                if (!gOtaBootResultChecked) {
+                    gOtaBootResultChecked = true;
+                    (void)ota_manager_check_pending_result(mqtt_manager_ota_progress_callback,
+                                                           mqtt_manager_ota_result_callback);
+                }
+            }
         }
         break;
     case MQTT_EVENT_DISCONNECTED:
+        if (gMqttState.state == MQTT_MANAGER_CONNECTING || gMqttState.state == MQTT_MANAGER_ERROR) {
+            gMqttLastAttemptFailed = true;
+        }
         gMqttState.connected = 0U;
+        gMqttMainSubscribeAcked = false;
+        gMqttInitialReportsSent = false;
         mqtt_manager_set_state_internal(MQTT_MANAGER_DISCONNECTED);
         ESP_LOGW(TAG, "mqtt disconnected");
         break;
     case MQTT_EVENT_ERROR:
         gMqttState.connected = 0U;
+        gMqttMainSubscribeAcked = false;
+        gMqttInitialReportsSent = false;
+        gMqttLastAttemptFailed = true;
         mqtt_manager_set_state_internal(MQTT_MANAGER_ERROR);
         ESP_LOGE(TAG, "mqtt error");
         break;
@@ -643,6 +826,10 @@ static void mqtt_connect_task(void *parameter)
             ESP_LOGI(TAG, "mqtt client recycle state=%d", (int)gMqttState.state);
             esp_mqtt_client_destroy(gMqttClient);
             gMqttClient = nullptr;
+            if (gMqttLastAttemptFailed) {
+                mqtt_manager_select_next_uri_after_failure();
+                gMqttLastAttemptFailed = false;
+            }
         }
 
         const bool shouldConnect =
@@ -653,6 +840,8 @@ static void mqtt_connect_task(void *parameter)
             gMqttState.state != MQTT_MANAGER_CONNECTING;
 
         if (shouldConnect) {
+            (void)mqtt_manager_register_device_once();
+
             if (gMqttClient == nullptr) {
                 mqtt_manager_refresh_enjoy_iot_identity();
                 esp_mqtt_client_config_t mqttCfg = {};
@@ -661,6 +850,7 @@ static void mqtt_connect_task(void *parameter)
                 mqttCfg.credentials.username = gMqttUsername;
                 mqttCfg.credentials.authentication.password = gMqttPassword;
                 mqttCfg.buffer.size = 1024;
+                mqttCfg.network.disable_auto_reconnect = true;
                 gMqttClient = esp_mqtt_client_init(&mqttCfg);
                 if (gMqttClient == nullptr) {
                     mqtt_manager_set_state_internal(MQTT_MANAGER_ERROR);
@@ -676,10 +866,17 @@ static void mqtt_connect_task(void *parameter)
 
             gMqttState.reconnect_attempts += 1U;
             mqtt_manager_set_state_internal(MQTT_MANAGER_CONNECTING);
-            ESP_LOGI(TAG, "mqtt connect attempt uri=%s", gMqttState.uri);
+            ESP_LOGI(TAG,
+                     "mqtt connect attempt uri=%s fallback=%u client_id=%s username=%s password=%s",
+                     gMqttState.uri,
+                     (unsigned)gMqttUsingFallback,
+                     gMqttState.client_id,
+                     gMqttUsername,
+                     gMqttPassword);
 
             esp_err_t err = esp_mqtt_client_start(gMqttClient);
             if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+                gMqttLastAttemptFailed = true;
                 mqtt_manager_set_state_internal(MQTT_MANAGER_ERROR);
                 ESP_LOGE(TAG, "esp_mqtt_client_start failed: %s", esp_err_to_name(err));
             }
@@ -708,6 +905,16 @@ bool mqtt_manager_init(void)
     gMqttState.configured = 0U;
     gMqttState.reconnect_attempts = 0U;
     gMqttState.uri[0] = '\0';
+    gMqttPrimaryUri[0] = '\0';
+    gMqttFallbackUri[0] = '\0';
+    gMqttUsingFallback = false;
+    gMqttLastAttemptFailed = false;
+    gMqttRegisterSucceeded = false;
+    gMqttLastRegisterAttemptMs = 0U;
+    gMqttSubscribeMsgId = -1;
+    gMqttOtaSubscribeMsgId = -1;
+    gMqttMainSubscribeAcked = false;
+    gMqttInitialReportsSent = false;
     gMqttState.client_id[0] = '\0';
     gMqttState.test_topic[0] = '\0';
     ota_manager_init();
@@ -715,12 +922,18 @@ bool mqtt_manager_init(void)
     system_state_set_mqtt_ready(1U);
 
     if (gMqttConnectTaskHandle == nullptr) {
-        xTaskCreate(mqtt_connect_task,
-                    "mqtt_connect_task",
-                    4096,
-                    nullptr,
-                    2,
-                    &gMqttConnectTaskHandle);
+        if (xTaskCreate(mqtt_connect_task,
+                        "mqtt_connect_task",
+                        4096,
+                        nullptr,
+                        2,
+                        &gMqttConnectTaskHandle) != pdPASS) {
+            system_state_set_mqtt_ready(0U);
+            mqtt_manager_set_state_internal(MQTT_MANAGER_ERROR);
+            ESP_LOGE(TAG, "failed to create mqtt_connect_task");
+            return false;
+        }
+        ESP_LOGI(TAG, "mqtt_connect_task started");
     }
 
     ESP_LOGI(TAG, "minimal mqtt manager initialized");
@@ -734,8 +947,17 @@ bool mqtt_manager_configure(const char *uri, const char *client_id)
         return false;
     }
 
-    std::strncpy(gMqttState.uri, uri, sizeof(gMqttState.uri) - 1U);
-    gMqttState.uri[sizeof(gMqttState.uri) - 1U] = '\0';
+    mqtt_manager_copy_uri(gMqttPrimaryUri, sizeof(gMqttPrimaryUri), uri);
+    mqtt_manager_copy_uri(gMqttFallbackUri, sizeof(gMqttFallbackUri), APP_MQTT_FALLBACK_BROKER_URI);
+    mqtt_manager_copy_uri(gMqttState.uri, sizeof(gMqttState.uri), gMqttPrimaryUri);
+    gMqttUsingFallback = false;
+    gMqttLastAttemptFailed = false;
+    gMqttRegisterSucceeded = false;
+    gMqttLastRegisterAttemptMs = 0U;
+    gMqttSubscribeMsgId = -1;
+    gMqttOtaSubscribeMsgId = -1;
+    gMqttMainSubscribeAcked = false;
+    gMqttInitialReportsSent = false;
     (void)client_id;
     mqtt_manager_refresh_enjoy_iot_identity();
     gMqttState.configured = 1U;
@@ -748,8 +970,9 @@ bool mqtt_manager_configure(const char *uri, const char *client_id)
 
     mqtt_manager_set_state_internal(MQTT_MANAGER_INITIALIZED);
     ESP_LOGI(TAG,
-             "mqtt configured uri=%s client_id=%s username=%s sub=%s post=%s",
+             "mqtt configured uri=%s fallback_uri=%s client_id=%s username=%s sub=%s post=%s",
              gMqttState.uri,
+             gMqttFallbackUri[0] != '\0' ? gMqttFallbackUri : "(none)",
              gMqttState.client_id,
              gMqttUsername,
              gMqttSubscribeTopic,
@@ -770,7 +993,7 @@ bool mqtt_manager_is_initialized(void)
 
 bool mqtt_manager_is_connected(void)
 {
-    return gMqttState.connected != 0U;
+    return gMqttState.connected != 0U && gMqttMainSubscribeAcked;
 }
 
 MqttManagerSnapshot mqtt_manager_get_snapshot(void)
@@ -819,7 +1042,7 @@ bool mqtt_manager_publish_online(void)
         return false;
     }
 
-    // 使用 device_sn 作为 deviceId（和 Arduino 一致）
+    // Use the compact WiFi STA MAC as the platform deviceId.
     static char deviceId[32] = {};
     mqtt_manager_make_payload_device_id(deviceId, sizeof(deviceId));
 
@@ -857,7 +1080,7 @@ bool mqtt_manager_publish_radar_snapshot(const RadarReportSnapshot *snapshot)
     const uint8_t secondaryEmotion =
         snapshot->emotion_valid != 0U ? snapshot->secondary_emotion : 8U;
 
-    // 使用 device_sn 作为 deviceId（和 Arduino 一致）
+    // Use the compact WiFi STA MAC as the platform deviceId.
     static char deviceId[32] = {};
     mqtt_manager_make_payload_device_id(deviceId, sizeof(deviceId));
 
@@ -933,7 +1156,7 @@ bool mqtt_manager_publish_sleep_snapshot(const RadarReportSnapshot *snapshot)
         return false;
     }
 
-    // 使用 device_sn 作为 deviceId（和 Arduino 一致）
+    // Use the compact WiFi STA MAC as the platform deviceId.
     static char deviceId[32] = {};
     mqtt_manager_make_payload_device_id(deviceId, sizeof(deviceId));
 
